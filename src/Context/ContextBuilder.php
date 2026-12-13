@@ -89,7 +89,7 @@ final class ContextBuilder
         // are capped too — previously they were appended unchecked, which is how
         // a configured budget of 20000 produced a 23237-token context. The
         // trigger itself is exempt and was already taken above.
-        foreach ($this->quotedPostIds($trigger) as $postId) {
+        foreach (self::quotedPostIds($trigger) as $postId) {
             $quoted = $discussion->comments()->with(['user', 'mentionsUsers', 'mentionsPosts.user'])->find($postId);
             if ($quoted === null) {
                 continue;
@@ -221,7 +221,7 @@ final class ContextBuilder
      *
      * @return list<int>
      */
-    private function quotedPostIds(CommentPost $trigger): array
+    public static function quotedPostIds(CommentPost $trigger): array
     {
         try {
             // parsed_content, not content — see unparse() above.

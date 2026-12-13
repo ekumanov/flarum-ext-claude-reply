@@ -152,6 +152,18 @@ ekumanov-claude-reply:
       max_context_posts: Max context posts
       max_context_posts_help: Hard cap on posts pulled into context, whatever the token budget allows.
 
+      max_attachments: Uploaded files to read
+      max_attachments_help: >-
+        How many PDFs and images (fof/upload) Claude reads per reply, from the post that
+        mentioned it and the posts that post quotes or replies to. Only the post author's own
+        uploads are read. 0 turns this off.
+
+      attachment_token_budget: Uploaded files token budget
+      attachment_token_budget_help: >-
+        Input tokens the files of one reply may add on top of the context budget. A PDF page
+        costs roughly 1,500 to 3,000 tokens. Files that do not fit are left out, and Claude is
+        told it could not read them.
+
       trigger_on_quote: Also reply when quoted
       trigger_on_quote_help: >-
         Flarum's Reply arrow and Quote button insert a link to a post, not a mention of an

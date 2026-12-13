@@ -260,6 +260,31 @@ app.initializers.add('ekumanov/claude-reply', () => {
 
   reg.registerSetting(
     {
+      setting: PREFIX + 'max_attachments',
+      type: 'number',
+      min: 0,
+      max: 10,
+      default: 4,
+      label: t('max_attachments'),
+      help: t('max_attachments_help'),
+    },
+    next()
+  );
+
+  reg.registerSetting(
+    {
+      setting: PREFIX + 'attachment_token_budget',
+      type: 'number',
+      min: 1000,
+      default: 50000,
+      label: t('attachment_token_budget'),
+      help: t('attachment_token_budget_help'),
+    },
+    next()
+  );
+
+  reg.registerSetting(
+    {
       setting: PREFIX + 'trigger_on_quote',
       type: 'boolean',
       label: t('trigger_on_quote'),

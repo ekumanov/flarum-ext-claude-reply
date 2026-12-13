@@ -7,6 +7,7 @@ use Ekumanov\ClaudeReply\Anthropic\ClaudeClient;
 use Ekumanov\ClaudeReply\Anthropic\ReplyResult;
 use Ekumanov\ClaudeReply\Anthropic\UnfinishedTurnException;
 use Ekumanov\ClaudeReply\BotAccount;
+use Ekumanov\ClaudeReply\Context\AttachmentResolver;
 use Ekumanov\ClaudeReply\Context\ContextBuilder;
 use Ekumanov\ClaudeReply\PostPublisher;
 use Ekumanov\ClaudeReply\Reply\GeneratedFiles;
@@ -56,6 +57,7 @@ class GenerateReplyJob extends AbstractJob
         SettingsRepositoryInterface $rawSettings,
         LoggerInterface $log,
         GeneratedFiles $files,
+        AttachmentResolver $resolver,
     ): void {
         $row = ReplyLog::find($this->logId);
 
@@ -64,7 +66,7 @@ class GenerateReplyJob extends AbstractJob
         }
 
         try {
-            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files);
+            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files, $resolver);
         } catch (Throwable $e) {
             // A turn that failed partway was still billed for the calls that
             // completed. Recording them keeps the ledger honest and — because
@@ -95,6 +97,7 @@ class GenerateReplyJob extends AbstractJob
         SettingsRepositoryInterface $rawSettings,
         LoggerInterface $log,
         GeneratedFiles $files,
+        AttachmentResolver $resolver,
     ): void {
         $botUser = $bot->get();
         if ($botUser === null) {
@@ -152,7 +155,19 @@ class GenerateReplyJob extends AbstractJob
             return;
         }
 
-        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $row->discussion_id);
+        // Each file is measured on its own, so one the API cannot read (too many
+        // pages, encrypted) costs only itself, not the whole reply.
+        $attachments = $claude->fitAttachments($resolver->resolve($trigger, $context), $forumTitle, $botName, $rendered, $actualTokens, $settings->attachmentTokenBudget());
+
+        if (! $attachments->isEmpty()) {
+            $log->info('claude-reply: uploaded files for this reply', [
+                'log_id' => $row->id,
+                'files' => $attachments->summary(),
+                'skipped' => $attachments->skipped,
+            ]);
+        }
+
+        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $row->discussion_id, $attachments);
 
         $this->recordUsage($row, $result);
 

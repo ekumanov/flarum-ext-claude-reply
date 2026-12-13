@@ -7,6 +7,8 @@ use Anthropic\Messages\CodeExecutionTool20260521;
 use Anthropic\Messages\Message;
 use Anthropic\Messages\ToolUseBlock;
 use Anthropic\Messages\WebSearchTool20260209;
+use Ekumanov\ClaudeReply\Context\Attachment;
+use Ekumanov\ClaudeReply\Context\Attachments;
 use Ekumanov\ClaudeReply\Search\ForumTools;
 use Ekumanov\ClaudeReply\Settings\ApiKey;
 use Ekumanov\ClaudeReply\Settings\SettingsRepository;
@@ -108,7 +110,7 @@ final class ClaudeClient
      * character heuristic; this is the authoritative number, used to refuse
      * an over-budget request before it is billed.
      */
-    public function countTokens(string $forumTitle, string $botName, string $context): int
+    public function countTokens(string $forumTitle, string $botName, string $context, ?Attachments $attachments = null): int
     {
         // The SDK's request option is advisory (see transporter()), so the
         // same figure goes to the transport, which is what actually enforces
@@ -117,7 +119,7 @@ final class ClaudeClient
         $timeout = 30.0;
 
         return $this->client($timeout)->messages->countTokens(
-            messages: [['role' => 'user', 'content' => $context]],
+            messages: [['role' => 'user', 'content' => $this->firstMessage($context, false, $attachments)]],
             model: $this->settings->model(),
             system: $this->systemPrompt->build($forumTitle, $botName),
             thinking: ['type' => 'adaptive'],
@@ -125,6 +127,31 @@ final class ClaudeClient
             // reply's 340s would not fit inside the job's 420s timeout.
             requestOptions: ['timeout' => $timeout, 'maxRetries' => 1],
         )->inputTokens;
+    }
+
+    /**
+     * Measure each uploaded file and keep the ones that fit the budget.
+     *
+     * One count per file rather than one for the lot: the API rejects a whole
+     * request over a single unreadable PDF, and measuring them apart both
+     * isolates that file and says what each one costs. A file whose count
+     * fails is left out and the model is told it could not be read.
+     *
+     * @param int $baseTokens the count for the same request without files
+     */
+    public function fitAttachments(Attachments $attachments, string $forumTitle, string $botName, string $context, int $baseTokens, int $budget): Attachments
+    {
+        if ($attachments->files === []) {
+            return $attachments;
+        }
+
+        return $attachments->withinBudget(function (Attachment $file) use ($forumTitle, $botName, $context, $baseTokens): ?int {
+            try {
+                return max(0, $this->countTokens($forumTitle, $botName, $context, new Attachments([$file])) - $baseTokens);
+            } catch (Throwable) {
+                return null;
+            }
+        }, $budget);
     }
 
     /**
@@ -185,7 +212,7 @@ final class ClaudeClient
      * Where the turn is still unfinished at the end, `stopReason` says so and
      * the caller refuses to publish it — see {@see ReplyResult::isIncomplete()}.
      */
-    public function reply(string $forumTitle, string $botName, string $context, int $discussionId): ReplyResult
+    public function reply(string $forumTitle, string $botName, string $context, int $discussionId, ?Attachments $attachments = null): ReplyResult
     {
         $tools      = [];
         $forumTools = $this->forumTools->enabled();
@@ -209,7 +236,7 @@ final class ClaudeClient
 
         $maxCalls   = $this->maxCalls($forumTools);
         $system     = $this->systemPrompt->build($forumTitle, $botName, $forumTools, $sandbox);
-        $messages   = [['role' => 'user', 'content' => $this->firstMessage($context, $tools !== [])]];
+        $messages   = [['role' => 'user', 'content' => $this->firstMessage($context, $tools !== [], $attachments)]];
         $perCall    = $sandbox ? self::SANDBOX_TIMEOUT_SECONDS : self::TIMEOUT_SECONDS;
         $deadline   = microtime(true) + ($sandbox ? self::SANDBOX_TOTAL_BUDGET_SECONDS : self::TOTAL_BUDGET_SECONDS);
 
@@ -441,19 +468,28 @@ final class ClaudeClient
      * would be pure loss. `api_calls` in the ledger is what says whether that
      * bet is paying off in practice.
      *
+     * Uploaded files, when there are any, go in front of the discussion text
+     * as their own blocks ({@see Attachments::blocks()}), so the breakpoint on
+     * the discussion covers them too — and a turn with a PDF in it is exactly
+     * the turn where re-sending the prefix at full price hurts most.
+     *
      * @return string|list<array<string, mixed>>
      */
-    private function firstMessage(string $context, bool $cacheable): string|array
+    private function firstMessage(string $context, bool $cacheable, ?Attachments $attachments = null): string|array
     {
-        if (! $cacheable) {
+        $files = $attachments?->blocks() ?? [];
+
+        if (! $cacheable && $files === []) {
             return $context;
         }
 
-        return [[
-            'type' => 'text',
-            'text' => $context,
-            'cacheControl' => ['type' => 'ephemeral'],
-        ]];
+        $text = ['type' => 'text', 'text' => $context];
+
+        if ($cacheable) {
+            $text['cacheControl'] = ['type' => 'ephemeral'];
+        }
+
+        return [...$files, $text];
     }
 
     /**

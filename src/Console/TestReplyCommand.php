@@ -6,6 +6,7 @@ use Ekumanov\ClaudeReply\Access\ReplyQuota;
 use Ekumanov\ClaudeReply\Access\TriggerGate;
 use Ekumanov\ClaudeReply\Anthropic\ClaudeClient;
 use Ekumanov\ClaudeReply\BotAccount;
+use Ekumanov\ClaudeReply\Context\AttachmentResolver;
 use Ekumanov\ClaudeReply\Context\ContextBuilder;
 use Ekumanov\ClaudeReply\Settings\ApiKey;
 use Ekumanov\ClaudeReply\Settings\SettingsRepository;
@@ -43,6 +44,7 @@ class TestReplyCommand extends Command
         ReplyQuota $quota,
         SettingsRepository $settings,
         SettingsRepositoryInterface $rawSettings,
+        AttachmentResolver $resolver,
     ): int {
         $postId = (int) $this->argument('post');
 
@@ -85,6 +87,12 @@ class TestReplyCommand extends Command
             $this->line('Oldest included: post #'.$context->posts[0]->number.' of #'.$post->number);
         }
         $this->line('Estimated tok  : '.$context->estimatedTokens().' (heuristic)');
+
+        $attachments = $resolver->resolve($post, $context);
+        $this->line('Uploads found  : '.$attachments->summary());
+        foreach ($attachments->skipped as $line) {
+            $this->line('  skipped      : '.$line);
+        }
         $this->line('Model          : '.$settings->model());
         $this->line('Effort         : '.$settings->effort());
 
@@ -102,6 +110,14 @@ class TestReplyCommand extends Command
 
         $this->line('System prompt  : ~'.$overhead.' tokens');
         $this->line('Context actual : ~'.max(0, $actual - $overhead).' tokens (vs '.$context->estimatedTokens().' estimated)');
+        $attachments = $claude->fitAttachments($attachments, $forumTitle, $botName, $rendered, $actual, $settings->attachmentTokenBudget());
+
+        if ($attachments->files !== []) {
+            $withFiles = $claude->countTokens($forumTitle, $botName, $rendered, $attachments);
+            $this->line('Uploads read   : '.$attachments->summary().' (~'.($withFiles - $actual).' tokens, budget '.$settings->attachmentTokenBudget().')');
+            $actual = $withFiles;
+        }
+
         $this->line('Billed input   : '.$actual.' tokens');
 
         if (! $this->option('send')) {
@@ -111,7 +127,7 @@ class TestReplyCommand extends Command
         $this->newLine();
         $this->info('=== CALLING API ===');
 
-        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $post->discussion_id);
+        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $post->discussion_id, $attachments);
 
         $this->line('stop_reason    : '.($result->stopReason ?? 'null'));
         $this->line('tokens in/out  : '.$result->inputTokens.' / '.$result->outputTokens);

@@ -340,6 +340,27 @@ final class SettingsRepository
         return max(1, min(50, $this->intSetting('forum_search_posts_read', 15)));
     }
 
+    /**
+     * How many uploaded PDFs and images one reply may read; 0 turns reading
+     * uploads off. See {@see \Ekumanov\ClaudeReply\Context\AttachmentResolver}
+     * for which posts' files count.
+     */
+    public function maxAttachments(): int
+    {
+        return max(0, min(10, $this->intSetting('max_attachments', 4)));
+    }
+
+    /**
+     * Input tokens the uploaded files of one reply may add, on top of
+     * {@see contextTokenBudget()}. A PDF page costs roughly 1,500–3,000, so
+     * the default covers about 15–25 pages. Files that would overshoot it are
+     * left out, and the model is told so.
+     */
+    public function attachmentTokenBudget(): int
+    {
+        return max(1000, $this->intSetting('attachment_token_budget', 50000));
+    }
+
     private function boolSetting(string $key, bool $default): bool
     {
         $v = $this->settings->get(self::PREFIX.$key);

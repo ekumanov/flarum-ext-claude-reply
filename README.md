@@ -112,6 +112,15 @@ Whole-thread-always is wrong: expensive on long threads, and the middle is mostl
 
 Posts are sent as their **unparsed source** (the markdown the author typed), not rendered HTML — cheaper and more faithful.
 
+## Uploaded PDFs and images
+
+With [fof/upload](https://github.com/FriendsOfFlarum/upload) installed, Claude reads the PDFs and images uploaded to the post that mentioned it and to the posts that post quotes or replies to. Without this, an upload reaches the model only as an `[upl-file …]` placeholder with a file name.
+
+- Only the **post author's own uploads** are read. Upload BBCode is plain text, so a member could otherwise paste someone else's file uuid and have the bot read it out. Private-shared files are never read.
+- PDFs go to the API as `document` blocks (up to 10 MB), images (JPEG, PNG, GIF, WebP, up to 5 MB) as `image` blocks. Files are read the way fof/upload's own downloader reads them and sent inline. Other file types are listed to the model as "not attached", with the reason.
+- **Uploaded files to read** (default 4, 0 = off) caps the count. **Uploaded files token budget** (default 50,000) caps what they add to the context; a PDF page costs roughly 1,500–3,000 tokens. Each file is measured with a free token count before the reply. A file that doesn't fit, or that the API can't read (encrypted, too many pages), is left out, and the model is told so.
+- `php flarum claude-reply:test <postId>` lists the uploads it found and skipped, free.
+
 ## Making files (optional)
 
 Turn on **Allow making files** and Claude gets Anthropic's code-execution sandbox: Python and a shell, run on Anthropic's side (not on your server), with no internet access. When a member asks for something a text reply can't be — a MIDI file, a chart, a CSV — Claude writes and runs a program, checks the result, and the file is attached below its reply.
@@ -134,6 +143,7 @@ Mentioning the bot sends that discussion's posts — other members' words, under
 
 - Private discussions (fof/byobu) are **always refused**, hard-coded, not a setting.
 - Hidden and pending-approval posts are excluded (the builder uses Flarum's own `comments()` scope).
+- Uploaded PDFs and images in the triggering post and the posts it quotes are sent too (see above).
 - Check your Anthropic org's data-retention setting before going live.
 
 An AI-disclosure `footer` is configurable and recommended.
