@@ -110,7 +110,12 @@ class TestReplyCommand extends Command
 
         $this->line('System prompt  : ~'.$overhead.' tokens');
         $this->line('Context actual : ~'.max(0, $actual - $overhead).' tokens (vs '.$context->estimatedTokens().' estimated)');
+        $found       = $attachments->skipped;
         $attachments = $claude->fitAttachments($attachments, $forumTitle, $botName, $rendered, $actual, $settings->attachmentTokenBudget());
+
+        foreach (array_slice($attachments->skipped, count($found)) as $line) {
+            $this->line('  left out     : '.$line);
+        }
 
         if ($attachments->files !== []) {
             $withFiles = $claude->countTokens($forumTitle, $botName, $rendered, $attachments);
