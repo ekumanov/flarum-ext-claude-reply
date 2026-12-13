@@ -125,7 +125,39 @@ final class AttachmentResolver
             }
         }
 
+        $elsewhere = $this->uploadsElsewhere($context, $ids);
+
+        if ($elsewhere !== []) {
+            $skipped[] = 'Uploads in post'.(count($elsewhere) > 1 ? 's' : '').' #'.implode(', #', $elsewhere)
+                .': files are read only from the post that mentioned you and the posts it replies to or quotes. '
+                .'To have one read, a member mentions you in a reply to (or a quote of) the post it is attached to.';
+        }
+
         return new Attachments($files, $skipped);
+    }
+
+    /**
+     * Numbers of the posts shown to the model that carry uploads it was not
+     * given because they are out of scope.
+     *
+     * Without this the model sees `[upl-file …]` placeholders, gets no files,
+     * and guesses at a fault — on the forum this was built for it told a
+     * member that the new feature "didn't take".
+     *
+     * @param list<int> $inScope post ids whose uploads were considered
+     * @return list<int>
+     */
+    private function uploadsElsewhere(DiscussionContext $context, array $inScope): array
+    {
+        $numbers = [];
+
+        foreach ($context->posts as $post) {
+            if (! in_array($post->id, $inScope, true) && preg_match('/\[upl-(?:file|image|image-preview)\b/i', $post->text)) {
+                $numbers[] = $post->number;
+            }
+        }
+
+        return $numbers;
     }
 
     /**

@@ -44,6 +44,13 @@ final class MentionSanitizer
      */
     private const QUOTED = '/\B@["“](?<name>((?!"#[a-z]{0,3}[0-9]+).)+)["”]#(?<prefix>[a-z]{0,3})(?<id>[0-9]+)\b/';
 
+    /**
+     * A quoted name with no id after it: `@"Name"`. Not a token flarum/mentions
+     * parses, so it publishes as literal text. The model writes it when it
+     * means a reply pointer and drops the `#p<id>` half.
+     */
+    private const IDLESS = '/\B@["“](?<name>[^"”\n]{1,100})["”](?!#[a-z]{0,3}[0-9])/u';
+
     /** Bare form: @username, not followed by `#`. */
     private const BARE = '/\B@(?<username>[a-z0-9_-]+)(?!#)/i';
 
@@ -86,6 +93,15 @@ final class MentionSanitizer
         if ($result === null) {
             return new SanitizedReply($text, []);
         }
+
+        // Valid tokens have already been kept with their id, which the
+        // lookahead excludes, so what this matches is only the broken form.
+        // Reduced to the plain name, the sentence still reads as written.
+        $result = preg_replace_callback(self::IDLESS, function (array $m) use (&$stripped): string {
+            $stripped[] = 'idless';
+
+            return $m['name'];
+        }, $result) ?? $result;
 
         $result = $this->sanitizeBare($result, $allowedHandles, $stripped);
 
