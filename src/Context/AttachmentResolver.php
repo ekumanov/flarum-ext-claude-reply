@@ -38,6 +38,13 @@ final class AttachmentResolver
     /** fof/upload's templates that carry a file uuid: file, image, image-preview. */
     private const UUID_PATTERN = '/<UPL-(?:FILE|IMAGE|IMAGE-PREVIEW)\b[^>]*\buuid="([^"]+)"/i';
 
+    /**
+     * An upload in a post's unparsed text. The uuid is required: without it,
+     * text that only talks about the tag matched too (the bot's own earlier
+     * reply, explaining that it saw `[upl-file …]` placeholders).
+     */
+    private const BBCODE_PATTERN = '/\[upl-(?:file|image|image-preview)\b[^\]]*\buuid=/i';
+
     /** The API's limit for one image. */
     public const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
@@ -152,7 +159,7 @@ final class AttachmentResolver
         $numbers = [];
 
         foreach ($context->posts as $post) {
-            if (! in_array($post->id, $inScope, true) && preg_match('/\[upl-(?:file|image|image-preview)\b/i', $post->text)) {
+            if (! in_array($post->id, $inScope, true) && preg_match(self::BBCODE_PATTERN, $post->text)) {
                 $numbers[] = $post->number;
             }
         }
