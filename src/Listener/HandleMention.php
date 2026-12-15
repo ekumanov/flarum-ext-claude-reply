@@ -16,6 +16,7 @@ use Flarum\Post\Event\Posted;
 use Flarum\Queue\RoutingQueue;
 use Flarum\User\User;
 use Illuminate\Contracts\Queue\Queue;
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Queue\SyncQueue;
 use Psr\Log\LoggerInterface;
 use s9e\TextFormatter\Utils;
@@ -65,6 +66,7 @@ final class HandleMention
         private readonly ReplyQuota $quota,
         private readonly Queue $queue,
         private readonly LoggerInterface $log,
+        private readonly ConnectionInterface $db,
     ) {}
 
     public function handle(Posted $event): void
@@ -209,7 +211,35 @@ final class HandleMention
         $logRow->created_at      = Carbon::now();
         $logRow->save();
 
-        $this->queue->push(new GenerateReplyJob($logRow->id));
+        // A new discussion's first post is saved inside core's transaction.
+        // Pushed straight away, a fast worker could look for this row before
+        // it is committed, find nothing and drop the job: no reply, and a
+        // pending row eating a quota slot for a day. So the push waits for the
+        // commit (and never happens if the discussion is rolled back). Outside
+        // a transaction afterCommit() runs the callback at once.
+        // The callback may run after core's commit, outside handle()'s
+        // try/catch, so it must not throw: the post is already saved.
+        $this->db->afterCommit(function () use ($logRow) {
+            try {
+                $this->queue->push(new GenerateReplyJob($logRow->id));
+            } catch (Throwable $e) {
+                $this->log->error('claude-reply: could not queue the reply', [
+                    'log_id' => $logRow->id,
+                    'err' => $e->getMessage(),
+                ]);
+
+                // Nothing was billed: mark it failed with no usage, which
+                // neither cap counts, instead of leaving it pending.
+                try {
+                    $logRow->status       = ReplyLog::STATUS_FAILED;
+                    $logRow->error        = 'could not queue: '.substr($e->getMessage(), 0, 200);
+                    $logRow->completed_at = Carbon::now();
+                    $logRow->save();
+                } catch (Throwable) {
+                    // The row stays pending; the log line above is the record.
+                }
+            }
+        });
     }
 
     /**

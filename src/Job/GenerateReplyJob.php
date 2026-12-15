@@ -3,6 +3,7 @@
 namespace Ekumanov\ClaudeReply\Job;
 
 use Carbon\Carbon;
+use Ekumanov\ClaudeReply\Access\TriggerRecheck;
 use Ekumanov\ClaudeReply\Anthropic\ClaudeClient;
 use Ekumanov\ClaudeReply\Anthropic\ReplyResult;
 use Ekumanov\ClaudeReply\Anthropic\UnfinishedTurnException;
@@ -58,6 +59,7 @@ class GenerateReplyJob extends AbstractJob
         LoggerInterface $log,
         GeneratedFiles $files,
         AttachmentResolver $resolver,
+        TriggerRecheck $recheck,
     ): void {
         $row = ReplyLog::find($this->logId);
 
@@ -66,7 +68,7 @@ class GenerateReplyJob extends AbstractJob
         }
 
         try {
-            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files, $resolver);
+            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files, $resolver, $recheck);
         } catch (Throwable $e) {
             // A turn that failed partway was still billed for the calls that
             // completed. Recording them keeps the ledger honest and — because
@@ -98,6 +100,7 @@ class GenerateReplyJob extends AbstractJob
         LoggerInterface $log,
         GeneratedFiles $files,
         AttachmentResolver $resolver,
+        TriggerRecheck $recheck,
     ): void {
         $botUser = $bot->get();
         if ($botUser === null) {
@@ -107,17 +110,12 @@ class GenerateReplyJob extends AbstractJob
 
         /** @var CommentPost|null $trigger */
         $trigger = CommentPost::find($row->trigger_post_id);
-        if ($trigger === null || $trigger->hidden_at !== null) {
-            // Deleted or hidden between mention and pickup — nothing to answer.
-            $this->markSkipped($row, 'trigger post gone');
-            return;
-        }
 
-        if ((bool) $trigger->is_private) {
-            // Held for approval (flarum/approval marks those private). The
-            // context builder only sees public posts, so the reply would answer
-            // a question it was never shown, in public.
-            $this->markSkipped($row, 'trigger post not public');
+        // Deleted, hidden, held for approval, moved to another discussion,
+        // or its discussion retagged/made private since the mention: nothing
+        // to answer, and nothing billed yet. See TriggerRecheck.
+        if (($reason = $recheck->reason($row, $trigger)) !== null) {
+            $this->markSkipped($row, $reason);
             return;
         }
 
@@ -193,6 +191,18 @@ class GenerateReplyJob extends AbstractJob
         }
 
         $text = trim($result->text);
+
+        // The turn can take minutes. If the post was moved, hidden or its
+        // discussion retagged or made private meanwhile, publish nothing (no
+        // files either). The usage is already recorded: it was billed.
+        if (($reason = $recheck->reason($row, CommentPost::find($row->trigger_post_id))) !== null) {
+            $this->markFailed($row, 'not published: '.$reason);
+            $log->warning('claude-reply: trigger changed during generation, reply not published', [
+                'log_id' => $row->id,
+                'reason' => $reason,
+            ]);
+            return;
+        }
 
         // Files the sandbox made. Fetched before the empty-text check: asked
         // for "only the file", a reply that is nothing but the attachment is

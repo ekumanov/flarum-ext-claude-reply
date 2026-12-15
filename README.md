@@ -7,8 +7,8 @@ Built to be kept on a short leash: only explicitly allowed members can trigger a
 ## How it works
 
 1. An allow-listed member mentions the bot account (`@claude_user` by default) in a post.
-2. A listener runs inside the post-save request, checks the gates, writes an audit row, and queues a job. No network I/O happens in the request.
-3. The worker assembles a token-budgeted excerpt of the discussion, makes **one** Messages API call, and posts the reply through Flarum's own API layer — so mentions resolve, notifications fire, realtime pushes it, and any purge-on-write hooks run exactly as for a human post.
+2. A listener runs inside the post-save request, checks the gates, writes an audit row, and queues a job once the post's transaction has committed (a rolled-back discussion queues nothing). No network I/O happens in the request.
+3. The worker re-checks the trigger before spending anything, and again before publishing: a post that was hidden, held, or moved to another discussion, a discussion retagged out of the allowed tags or made private, or a member taken off the allow-list in the meantime gets no reply. Then it assembles a token-budgeted excerpt of the discussion, makes **one** Messages API call, and posts the reply through Flarum's own API layer — so mentions resolve, notifications fire, realtime pushes it, and any purge-on-write hooks run exactly as for a human post.
 
 There is no session state. Claude's own replies are ordinary posts, so the next time it is mentioned in the same thread it reads its earlier answers back as context.
 
@@ -169,6 +169,8 @@ Prompt caching is deliberately **not** used: mentions arrive minutes or hours ap
 | A member stopped getting replies | Their per-member cap. `skipped` rows in the audit table record it, with `per_user_daily_limit_reached` in `error`. |
 | `no API key configured` | `config.php` key missing or the file wasn't reloaded. |
 | Audit row stuck `pending` | The worker never picked the job up. |
+| Audit row `skipped` with `trigger post moved…`, `discussion is private`, `…no longer in a tag…` | The post or its discussion changed between the mention and the worker picking it up; nothing was billed. `failed` with `not published: …` means it changed while the reply was being written: the turn was billed, nothing was posted. |
+| Audit row `failed` with `could not queue` | The queue rejected the job (Redis down). Nothing was billed and the row counts against no cap. |
 | Audit row `failed` | Read its `error` column — it holds the API error verbatim (truncated to 255 chars). |
 | Reply cut off mid-sentence | `max_tokens` too low. It caps thinking **and** visible text together. |
 
@@ -183,6 +185,14 @@ Non-obvious Flarum 2.0 details this depends on, all verified against rc.5:
 - **Initializers run before `app.forum` exists.** Core's `boot()` calls initializers, *then* assigns `app.forum` from the store, so reading the payload at the top of an initializer throws on every page load.
 - **`state` is a reserved attr name for modals.** `ModalManager` passes its own `state` down to the modal component, silently clobbering an attr of that name.
 - **Don't name a job method `fail()`.** `AbstractJob` inherits a public `fail()` from Laravel's `InteractsWithQueue`; redeclaring it privately is a class-load fatal, which no `try/catch` can see — the symptom is a worker that dies silently mid-listener.
+
+## Tests
+
+Integration tests use `flarum/testing` and must run on MySQL (without the `DB_*` variables `test:setup` silently writes a SQLite config):
+
+```bash
+DB_DRIVER=mysql DB_HOST=127.0.0.1 DB_PORT=3307 DB_DATABASE=flarum_claude_reply_test DB_USERNAME=root DB_PASSWORD=secret composer test:setup && composer test
+```
 
 ## Licence
 

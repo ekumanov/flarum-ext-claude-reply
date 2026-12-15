@@ -16,6 +16,10 @@
         "php": "^8.2",
         "anthropic-ai/sdk": "^0.42"
     },
+    "require-dev": {
+        "flarum/testing": "^2.0",
+        "flarum/tags": "^2.0"
+    },
     "authors": [
         {
             "name": "ekumanov",
@@ -26,6 +30,15 @@
         "psr-4": {
             "Ekumanov\\ClaudeReply\\": "src/"
         }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Ekumanov\\ClaudeReply\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit -c tests/phpunit.integration.xml",
+        "test:setup": "@php tests/integration/setup.php"
     },
     "extra": {
         "flarum-extension": {
