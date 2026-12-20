@@ -2,6 +2,7 @@
 
 namespace Ekumanov\ClaudeReply\Context;
 
+use Ekumanov\ClaudeReply\BotAccount;
 use Ekumanov\ClaudeReply\Settings\SettingsRepository;
 use Flarum\Foundation\Paths;
 use Flarum\Post\CommentPost;
@@ -13,63 +14,175 @@ use s9e\TextFormatter\Utils;
 use Throwable;
 
 /**
- * Finds the PDFs and pictures uploaded (with fof/upload) to the posts a reply
- * is about, and loads their bytes.
+ * Finds the files and pictures in the posts a reply is shown, and loads their
+ * bytes: fof/upload PDFs, images and text files, plus pictures members embed
+ * from elsewhere (`![](https://…)`, `[img]`).
  *
- * Which posts: the one that mentioned the bot, and the posts it quotes or
- * replies to. Not the whole thread. A PDF costs thousands of tokens a page, and
- * a file three screens up that nobody pointed at is not what was asked about.
+ * Which posts: every post in the context, in an order that spends the file
+ * limit and the token budget where they matter most —
+ *   1. the post that mentioned the bot, and the posts it quotes or replies to;
+ *   2. pictures in the other posts, newest first;
+ *   3. PDFs and text files in the other posts, newest first.
+ * Before 1.7.0 only tier 1 was read, so "@claude what do you make of the photo
+ * above?" got "I can't see images" — the commonest way to ask is to mention it
+ * in a fresh post that quotes nothing. Pictures come before documents in tier
+ * 2 because they are cheap (~1.5k tokens) and usually what a thread is
+ * discussing; a PDF from far up the thread can cost 45k.
  *
- * Whose files: only the post author's own uploads. fof/upload BBCode is plain
- * text, so anyone can type `[upl-file uuid=…]` with somebody else's uuid; the
- * forum would render nothing useful for it, but this resolver would otherwise
- * read the file and repeat its contents in public. Private-shared files are
- * never read for the same reason.
+ * Whose files: an upload is read only in a post by the member who uploaded it.
+ * fof/upload BBCode is plain text, so anyone can type `[upl-file uuid=…]` with
+ * somebody else's uuid; the forum renders nothing useful for it, but this
+ * resolver would otherwise read the file and repeat its contents in public.
+ * Private-shared files are never read for the same reason. (A quoted upload
+ * is still read — in the quoted post, by its own author.) Embedded pictures
+ * from other hosts have no owner to check; they are on display to every reader
+ * of the post anyway.
  *
  * Bytes are read the way fof/upload's own downloader reads them: from disk for
- * local uploads, over HTTP from the stored URL for everything else. They are
- * sent to the API inline (base64) rather than as a URL, because the file host
- * may sit behind bot protection that Anthropic's fetcher would not get through.
- *
- * Optional on fof/upload: without its table this returns nothing.
+ * local uploads, over HTTP from the stored URL for everything else. Other
+ * hosts are fetched through {@see SafeImageFetcher}, since the URL is chosen by
+ * whoever wrote the post. Everything is sent to the API inline (base64) rather
+ * than as a URL, because the file host may sit behind bot protection that
+ * Anthropic's fetcher would not get through.
  */
 final class AttachmentResolver
 {
     /** fof/upload's templates that carry a file uuid: file, image, image-preview. */
     private const UUID_PATTERN = '/<UPL-(?:FILE|IMAGE|IMAGE-PREVIEW)\b[^>]*\buuid="([^"]+)"/i';
 
-    /**
-     * An upload in a post's unparsed text. The uuid is required: without it,
-     * text that only talks about the tag matched too (the bot's own earlier
-     * reply, explaining that it saw `[upl-file …]` placeholders).
-     */
-    private const BBCODE_PATTERN = '/\[upl-(?:file|image|image-preview)\b[^\]]*\buuid=/i';
-
-    /** The API's limit for one image. */
-    public const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+    /** Read before scaling down; a phone photo is 3–8 MB. */
+    public const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
     /** Well under the API's 32 MB request limit once base64 adds a third. */
     public const MAX_PDF_BYTES = 10 * 1024 * 1024;
+
+    /** About 130k tokens of text; the budget decides how much of that fits. */
+    public const MAX_TEXT_BYTES = 512 * 1024;
+
+    /**
+     * Every file read for one reply, uploads and other hosts alike, shares this
+     * many seconds. It runs before the API turn's own budget starts, so it has
+     * to stay small for both to fit inside GenerateReplyJob's timeout.
+     */
+    public const LOAD_SECONDS = 30.0;
+
+    private const TIER_POINTED = 0;
+    private const TIER_PICTURE = 1;
+    private const TIER_DOCUMENT = 2;
 
     public function __construct(
         private readonly SettingsRepository $settings,
         private readonly ConnectionInterface $db,
         private readonly Paths $paths,
         private readonly LoggerInterface $log,
+        private readonly BotAccount $bot,
+        private readonly SafeImageFetcher $fetcher,
     ) {}
 
     public function resolve(CommentPost $trigger, DiscussionContext $context): Attachments
     {
         $max = $this->settings->maxAttachments();
 
-        if ($max === 0 || ! $this->hasUploads()) {
+        if ($max === 0) {
             return new Attachments();
         }
 
-        // Trigger first, then what it points at — but only posts the model was
-        // actually shown, so every file has a post to belong to.
+        $pointed = $this->pointedPostIds($trigger, $context);
+        $ids = array_values(array_unique([...$pointed, ...$this->newestFirst($context)]));
+        $botId = $this->bot->id();
+
+        $posts = Post::query()->whereIn('id', $ids)->with('user')->get()->keyBy('id');
+        $uploads = $this->hasUploads();
+
+        // Gather every candidate first, so the tiers can be ordered across posts
+        // before a single byte is downloaded.
+        $candidates = [];
+        $skipped = [];
+        $seen = [];
+
+        foreach ($ids as $id) {
+            $post = $posts->get($id);
+
+            if ($post === null || $post->user_id === null || ($botId !== null && (int) $post->user_id === $botId)) {
+                continue;
+            }
+
+            $isPointed = in_array($id, $pointed, true);
+            $author = (string) ($post->user?->display_name ?? '[deleted user]');
+
+            foreach ($this->filesIn($post, $uploads) as $file) {
+                if (isset($seen[$file['key']])) {
+                    continue;
+                }
+                $seen[$file['key']] = true;
+
+                $file['post'] = $post;
+                $file['author'] = $author;
+                $file['label'] = sprintf('"%s" (post #%d by %s)', $file['name'], $post->number, $author);
+
+                if ($file['kind'] === null) {
+                    // Audio, archives, MIDI: say so only where someone pointed at
+                    // the post, or a busy music thread fills the note with noise.
+                    if ($isPointed) {
+                        $skipped[] = "{$file['label']}: only PDFs, images and text files can be read";
+                    }
+                    continue;
+                }
+
+                $file['tier'] = $isPointed ? self::TIER_POINTED : ($file['kind'] === 'image' ? self::TIER_PICTURE : self::TIER_DOCUMENT);
+                $candidates[] = $file;
+            }
+        }
+
+        // Stable: within a tier, posts keep the order above (pointed first,
+        // then newest first), and a post's files keep theirs.
+        usort($candidates, fn (array $a, array $b) => $a['tier'] <=> $b['tier']);
+
+        $files = [];
+        $overLimit = [];
+        $deadline = microtime(true) + self::LOAD_SECONDS;
+
+        foreach ($candidates as $c) {
+            if (count($files) >= $max) {
+                $overLimit[(int) $c['post']->number] = true;
+                continue;
+            }
+
+            if ($deadline - microtime(true) < 1.0) {
+                $skipped[] = "{$c['label']}: not loaded, the time for reading files ran out";
+                continue;
+            }
+
+            $loaded = $this->load($c, $deadline, $reason);
+
+            if ($loaded === null) {
+                $skipped[] = "{$c['label']}: {$reason}";
+                continue;
+            }
+
+            [$bytes, $type] = $loaded;
+            $files[] = new Attachment((int) $c['post']->number, $c['author'], $c['name'], $type, $bytes);
+        }
+
+        if ($overLimit !== []) {
+            $numbers = array_keys($overLimit);
+            sort($numbers);
+            $skipped[] = 'Files in post'.(count($numbers) > 1 ? 's' : '').' #'.implode(', #', $numbers)
+                .": over the limit of {$max} files per reply (the post that mentioned you and what it quotes come first, then the newest posts)";
+        }
+
+        return new Attachments($files, $skipped);
+    }
+
+    /**
+     * The trigger, then the shown posts it quotes or replies to.
+     *
+     * @return list<int>
+     */
+    private function pointedPostIds(CommentPost $trigger, DiscussionContext $context): array
+    {
         $shown = $context->postIds();
-        $ids   = [(int) $trigger->id];
+        $ids = [(int) $trigger->id];
 
         foreach (ContextBuilder::quotedPostIds($trigger) as $id) {
             if (in_array($id, $shown, true) && ! in_array($id, $ids, true)) {
@@ -77,107 +190,28 @@ final class AttachmentResolver
             }
         }
 
-        $posts = Post::query()->whereIn('id', $ids)->with('user')->get()->keyBy('id');
-
-        $files   = [];
-        $skipped = [];
-        $seen    = [];
-
-        foreach ($ids as $id) {
-            $post = $posts->get($id);
-
-            if ($post === null || $post->user_id === null) {
-                continue;
-            }
-
-            $author = (string) ($post->user?->display_name ?? '[deleted user]');
-
-            foreach ($this->uploadsIn($post) as $row) {
-                if (isset($seen[$row->id])) {
-                    continue;
-                }
-                $seen[$row->id] = true;
-
-                $name  = (string) $row->base_name;
-                $label = sprintf('"%s" (post #%d by %s)', $name, $post->number, $author);
-                $type  = strtolower((string) $row->type);
-                $isPdf = $type === Attachment::PDF;
-
-                if (! $isPdf && ! in_array($type, Attachment::IMAGE_TYPES, true)) {
-                    $skipped[] = "{$label}: only PDFs and images can be read";
-                    continue;
-                }
-
-                if (count($files) >= $max) {
-                    $skipped[] = "{$label}: over the limit of {$max} files per reply";
-                    continue;
-                }
-
-                $limit = $isPdf ? self::MAX_PDF_BYTES : self::MAX_IMAGE_BYTES;
-
-                if ((int) $row->size > $limit) {
-                    $skipped[] = "{$label}: larger than ".(int) ($limit / 1048576).' MB';
-                    continue;
-                }
-
-                $bytes = $this->read($row, $limit);
-                $sniffed = $bytes === null ? null : Attachment::sniff($bytes);
-
-                if ($sniffed === null || ($sniffed === Attachment::PDF) !== $isPdf) {
-                    $skipped[] = "{$label}: could not be loaded";
-                    continue;
-                }
-
-                $files[] = new Attachment((int) $post->number, $author, $name, $sniffed, $bytes);
-            }
-        }
-
-        $elsewhere = $this->uploadsElsewhere($context, $ids);
-
-        if ($elsewhere !== []) {
-            $skipped[] = 'Uploads in post'.(count($elsewhere) > 1 ? 's' : '').' #'.implode(', #', $elsewhere)
-                .': files are read only from the post that mentioned you and the posts it replies to or quotes. '
-                .'To have one read, a member mentions you in a reply to (or a quote of) the post it is attached to.';
-        }
-
-        return new Attachments($files, $skipped);
+        return $ids;
     }
 
-    /**
-     * Numbers of the posts shown to the model that carry uploads it was not
-     * given because they are out of scope.
-     *
-     * Without this the model sees `[upl-file …]` placeholders, gets no files,
-     * and guesses at a fault — on the forum this was built for it told a
-     * member that the new feature "didn't take".
-     *
-     * @param list<int> $inScope post ids whose uploads were considered
-     * @return list<int>
-     */
-    private function uploadsElsewhere(DiscussionContext $context, array $inScope): array
+    /** @return list<int> */
+    private function newestFirst(DiscussionContext $context): array
     {
-        $numbers = [];
+        $posts = $context->posts;
+        usort($posts, fn (ContextPost $a, ContextPost $b) => $b->number <=> $a->number);
 
-        foreach ($context->posts as $post) {
-            if (! in_array($post->id, $inScope, true) && preg_match(self::BBCODE_PATTERN, $post->text)) {
-                $numbers[] = $post->number;
-            }
-        }
-
-        return $numbers;
+        return array_map(fn (ContextPost $p) => $p->id, $posts);
     }
 
     /**
-     * The post author's own uploads that this post's markup refers to, in the
-     * order fof/upload stored them.
+     * The files one post's markup refers to: its author's own fof/upload files
+     * (by uuid tag or by an image whose URL is the upload's), in upload order,
+     * then pictures embedded from elsewhere, in the order they appear.
      *
-     * Two ways a post points at an upload: a fof/upload tag carrying the uuid,
-     * or a plain Markdown image whose URL is an upload's URL (fof/upload's
-     * "markdown image" template inserts exactly that).
+     * `kind` is 'pdf', 'image', 'text', or null for a type that cannot be read.
      *
-     * @return list<object>
+     * @return list<array{key: string, name: string, kind: ?string, row: ?object, url: ?string}>
      */
-    private function uploadsIn(Post $post): array
+    private function filesIn(Post $post, bool $uploads): array
     {
         $xml = (string) $post->parsed_content;
 
@@ -194,18 +228,130 @@ final class AttachmentResolver
             return [];
         }
 
-        return $this->db->table('fof_upload_files')
-            ->where('actor_id', $post->user_id)
-            ->where('upload_method', '!=', 'private-shared')
-            ->where(function ($q) use ($uuids, $urls) {
-                $q->whereIn('uuid', $uuids ?: [''])->orWhereIn('url', $urls ?: ['']);
-            })
-            ->orderBy('id')
-            ->get(['id', 'base_name', 'path', 'url', 'type', 'size', 'upload_method'])
-            ->all();
+        $files = [];
+        $uploadUrls = [];
+
+        if ($uploads) {
+            // Every row the markup names, whoever uploaded it: a URL that IS an
+            // upload must never fall through to the external fetcher, which
+            // would read another member's (or a private-shared) file by link.
+            $rows = $this->db->table('fof_upload_files')
+                ->where(function ($q) use ($uuids, $urls) {
+                    $q->whereIn('uuid', $uuids ?: [''])->orWhereIn('url', $urls ?: ['']);
+                })
+                ->orderBy('id')
+                ->get(['id', 'actor_id', 'base_name', 'path', 'url', 'type', 'size', 'upload_method']);
+
+            foreach ($rows as $row) {
+                $uploadUrls[(string) $row->url] = true;
+
+                if ((int) $row->actor_id !== (int) $post->user_id || $row->upload_method === 'private-shared') {
+                    continue;
+                }
+
+                $files[] = [
+                    'key' => 'upload:'.$row->id,
+                    'name' => (string) $row->base_name,
+                    'kind' => self::kindOf(strtolower((string) $row->type)),
+                    'row' => $row,
+                    'url' => null,
+                ];
+            }
+        }
+
+        foreach ($urls as $url) {
+            if (isset($uploadUrls[$url]) || ! preg_match('#^https?://#i', $url)) {
+                continue;
+            }
+
+            $files[] = [
+                'key' => 'url:'.$url,
+                'name' => self::nameFromUrl($url),
+                'kind' => 'image',
+                'row' => null,
+                'url' => $url,
+            ];
+        }
+
+        return $files;
     }
 
-    private function read(object $row, int $limit): ?string
+    private static function kindOf(string $type): ?string
+    {
+        return match (true) {
+            $type === Attachment::PDF => 'pdf',
+            in_array($type, Attachment::IMAGE_TYPES, true) => 'image',
+            in_array($type, Attachment::TEXT_TYPES, true) => 'text',
+            default => null,
+        };
+    }
+
+    private static function nameFromUrl(string $url): string
+    {
+        $path = (string) parse_url($url, PHP_URL_PATH);
+        $base = rawurldecode(basename($path));
+        $host = (string) parse_url($url, PHP_URL_HOST);
+
+        return ($base !== '' && $base !== '/' ? mb_substr($base, 0, 80) : 'image').($host !== '' ? " from {$host}" : '');
+    }
+
+    /**
+     * @param array<string, mixed> $c
+     * @return array{0: string, 1: string}|null [bytes, media type]
+     */
+    private function load(array $c, float $deadline, ?string &$reason): ?array
+    {
+        $reason = 'could not be loaded';
+        $limit = match ($c['kind']) {
+            'pdf' => self::MAX_PDF_BYTES,
+            'text' => self::MAX_TEXT_BYTES,
+            default => self::MAX_IMAGE_BYTES,
+        };
+
+        if ($c['row'] !== null && (int) $c['row']->size > $limit) {
+            $reason = 'larger than '.round($limit / 1048576, 1).' MB';
+
+            return null;
+        }
+
+        $bytes = $c['row'] !== null
+            ? $this->readUpload($c['row'], $limit, $deadline)
+            : $this->fetcher->fetch((string) $c['url'], $limit, $deadline);
+
+        if ($bytes === null) {
+            if ($c['row'] === null) {
+                $reason = 'the picture could not be fetched from its host';
+            }
+
+            return null;
+        }
+
+        if ($c['kind'] === 'text') {
+            $text = Attachment::asText($bytes);
+
+            return $text === null ? null : [$text, Attachment::TEXT];
+        }
+
+        $sniffed = Attachment::sniff($bytes);
+
+        if ($sniffed === null || ($sniffed === Attachment::PDF) !== ($c['kind'] === 'pdf')) {
+            return null;
+        }
+
+        if ($sniffed === Attachment::PDF) {
+            return [$bytes, $sniffed];
+        }
+
+        $fitted = ImageNormalizer::fit($bytes, $sniffed);
+
+        if ($fitted === null) {
+            $reason = 'the picture is too large or damaged to send';
+        }
+
+        return $fitted;
+    }
+
+    private function readUpload(object $row, int $limit, float $deadline): ?string
     {
         try {
             if ($row->upload_method === 'local') {
@@ -218,7 +364,8 @@ final class AttachmentResolver
                     return null;
                 }
 
-                $response = (new GuzzleClient(['timeout' => 20, 'connect_timeout' => 5]))->get($url);
+                $left = max(1.0, min(20.0, $deadline - microtime(true)));
+                $response = (new GuzzleClient(['timeout' => $left, 'connect_timeout' => min(5.0, $left)]))->get($url);
                 $bytes = (string) $response->getBody();
             }
         } catch (Throwable $e) {

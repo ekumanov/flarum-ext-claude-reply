@@ -264,7 +264,7 @@ app.initializers.add('ekumanov/claude-reply', () => {
       type: 'number',
       min: 0,
       max: 10,
-      default: 4,
+      default: 8,
       label: t('max_attachments'),
       help: t('max_attachments_help'),
     },

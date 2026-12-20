@@ -62,6 +62,9 @@ final class ClaudeClient
      */
     private const TOTAL_BUDGET_SECONDS = 340.0;
 
+    /** Time allowed for pricing the attachments, one count_tokens call each. */
+    private const MEASURE_SECONDS = 30.0;
+
     /**
      * The same two ceilings when the code-execution sandbox is on.
      *
@@ -145,13 +148,17 @@ final class ClaudeClient
             return $attachments;
         }
 
+        // Up to 10 files at up to 2×30s each would otherwise come straight out
+        // of the job's timeout before the turn's own budget even starts.
+        $deadline = microtime(true) + self::MEASURE_SECONDS;
+
         return $attachments->withinBudget(function (Attachment $file) use ($forumTitle, $botName, $context, $baseTokens): ?int {
             try {
                 return max(0, $this->countTokens($forumTitle, $botName, $context, new Attachments([$file])) - $baseTokens);
             } catch (Throwable) {
                 return null;
             }
-        }, $budget);
+        }, $budget, $deadline);
     }
 
     /**

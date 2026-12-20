@@ -341,13 +341,13 @@ final class SettingsRepository
     }
 
     /**
-     * How many uploaded PDFs and images one reply may read; 0 turns reading
-     * uploads off. See {@see \Ekumanov\ClaudeReply\Context\AttachmentResolver}
+     * How many PDFs, pictures and text files one reply may read; 0 turns
+     * reading files off. See {@see \Ekumanov\ClaudeReply\Context\AttachmentResolver}
      * for which posts' files count.
      */
     public function maxAttachments(): int
     {
-        return max(0, min(10, $this->intSetting('max_attachments', 4)));
+        return max(0, min(10, $this->intSetting('max_attachments', 8)));
     }
 
     /**

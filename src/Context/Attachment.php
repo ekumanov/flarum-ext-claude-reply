@@ -14,6 +14,12 @@ final readonly class Attachment
 {
     public const PDF = 'application/pdf';
 
+    /** A plain-text upload (notes, CSV, JSON, a log), sent as a text document. */
+    public const TEXT = 'text/plain';
+
+    /** Stored upload types read as text, once the bytes prove to be UTF-8 text. */
+    public const TEXT_TYPES = ['text/plain', 'text/csv', 'text/markdown', 'text/x-markdown', 'text/tab-separated-values', 'application/json', 'text/xml', 'application/xml'];
+
     /** The image types the Messages API accepts. */
     public const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 
@@ -30,10 +36,20 @@ final readonly class Attachment
         return $this->mediaType === self::PDF;
     }
 
+    public function isText(): bool
+    {
+        return $this->mediaType === self::TEXT;
+    }
+
+    public function isImage(): bool
+    {
+        return in_array($this->mediaType, self::IMAGE_TYPES, true);
+    }
+
     /** How the file is introduced to the model, and named in the job log. */
     public function label(): string
     {
-        return sprintf('"%s" (%s, attached to post #%d by %s)', $this->name, $this->isPdf() ? 'PDF' : 'image', $this->postNumber, $this->author);
+        return sprintf('"%s" (%s, attached to post #%d by %s)', $this->name, $this->isPdf() ? 'PDF' : ($this->isText() ? 'text file' : 'image'), $this->postNumber, $this->author);
     }
 
     /**
@@ -47,6 +63,10 @@ final readonly class Attachment
     public function blocks(int $index): array
     {
         $caption = ['type' => 'text', 'text' => "Attachment {$index}: ".$this->label()];
+
+        if ($this->isText()) {
+            return [$caption, ['type' => 'document', 'source' => ['type' => 'text', 'mediaType' => self::TEXT, 'data' => $this->bytes], 'title' => $this->name]];
+        }
         $source  = ['type' => 'base64', 'mediaType' => $this->mediaType, 'data' => base64_encode($this->bytes)];
 
         if ($this->isPdf()) {
@@ -70,5 +90,22 @@ final readonly class Attachment
             str_starts_with($bytes, 'RIFF') && substr($bytes, 8, 4) === 'WEBP' => 'image/webp',
             default => null,
         };
+    }
+
+    /**
+     * Whether bytes are readable text: valid UTF-8 (a BOM is dropped) with no
+     * NUL bytes. Returns the text, or null for anything binary.
+     */
+    public static function asText(string $bytes): ?string
+    {
+        if (str_starts_with($bytes, "\xEF\xBB\xBF")) {
+            $bytes = substr($bytes, 3);
+        }
+
+        if (trim($bytes) === '' || str_contains($bytes, "\0") || ! mb_check_encoding($bytes, 'UTF-8')) {
+            return null;
+        }
+
+        return $bytes;
     }
 }

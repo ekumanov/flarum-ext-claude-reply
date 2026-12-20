@@ -112,14 +112,17 @@ Whole-thread-always is wrong: expensive on long threads, and the middle is mostl
 
 Posts are sent as their **unparsed source** (the markdown the author typed), not rendered HTML — cheaper and more faithful.
 
-## Uploaded PDFs and images
+## Pictures, PDFs and text files
 
-With [fof/upload](https://github.com/FriendsOfFlarum/upload) installed, Claude reads the PDFs and images uploaded to the post that mentioned it and to the posts that post quotes or replies to. Without this, an upload reaches the model only as an `[upl-file …]` placeholder with a file name.
+Claude sees the pictures and reads the files in the posts it is shown, not just their placeholders: fof/upload PDFs, images and text files (txt, csv, md, json, xml), plus pictures members embed from other sites (`![](https://…)`, `[img]`).
 
-- Only the **post author's own uploads** are read. Upload BBCode is plain text, so a member could otherwise paste someone else's file uuid and have the bot read it out. Private-shared files are never read.
-- PDFs go to the API as `document` blocks (up to 10 MB), images (JPEG, PNG, GIF, WebP, up to 5 MB) as `image` blocks. Files are read the way fof/upload's own downloader reads them and sent inline. Other file types are listed to the model as "not attached", with the reason.
-- **Uploaded files to read** (default 4, 0 = off) caps the count. **Uploaded files token budget** (default 50,000) caps what they add to the context; a PDF page costs roughly 1,500–3,000 tokens. Each file is measured with a free token count before the reply. A file that doesn't fit, or that the API can't read (encrypted, too many pages), is left out, and the model is told so.
-- `php flarum claude-reply:test <postId>` lists the uploads it found and skipped, free.
+- **Order**, which decides what makes the cut when there are more files than the limit or the budget allows: the post that mentioned Claude and the posts it quotes first, then pictures in the other shown posts (newest first), then their PDFs and text files (newest first). Pictures come before documents because they are cheap (~1.5k tokens) and usually what a thread is about.
+- fof/upload files are read only in **their uploader's own posts**. Upload BBCode is plain text, so a member could otherwise paste someone else's file uuid and have the bot read it out. Private-shared files are never read, and a link to any upload never goes through the external fetcher.
+- Pictures from other sites are fetched with an SSRF guard: http(s) on the default port, every resolved address must be public, the connection is pinned to the checked address, redirects are re-checked hop by hop, and all file reads in one reply share a 30 s budget, and pricing them another 30 s.
+- Large photos are scaled to 1,568 px (the size the API reads anyway) and turned upright from their EXIF orientation, so phone photos are never refused for size. Needs GD; without it a picture that already fits is sent as is.
+- PDFs go as `document` blocks (up to 10 MB), text files as text documents (up to 512 kB), pictures as `image` blocks, all inline. Audio, archives and other types in the post that mentioned Claude are listed to the model as "not attached", with the reason.
+- **Files and pictures to read** (default 8, max 10, 0 = off) caps the count. **Uploaded files token budget** (default 50,000) caps what they add to the context; a PDF page costs roughly 1,500–3,000 tokens. Each file is measured with a free token count before the reply. A file that doesn't fit, or that the API can't read (encrypted, too many pages), is left out, and the model is told so.
+- `php flarum claude-reply:test <postId>` lists the files it found and skipped, free.
 
 ## Making files (optional)
 
