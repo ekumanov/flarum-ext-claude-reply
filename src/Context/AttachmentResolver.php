@@ -23,6 +23,7 @@ use Throwable;
  *   1. the post that mentioned the bot, and the posts it quotes or replies to;
  *   2. pictures in the other posts, newest first;
  *   3. PDFs and text files in the other posts, newest first.
+ * Within 2 and 3, posts that other shown posts quote or reply to go first.
  * Before 1.7.0 only tier 1 was read, so "@claude what do you make of the photo
  * above?" got "I can't see images" — the commonest way to ask is to mention it
  * in a fresh post that quotes nothing. Pictures come before documents in tier
@@ -92,6 +93,7 @@ final class AttachmentResolver
         $botId = $this->bot->id();
 
         $posts = Post::query()->whereIn('id', $ids)->with('user')->get()->keyBy('id');
+        $refs = self::referenceCounts($posts->all());
         $uploads = $this->hasUploads();
 
         // Gather every candidate first, so the tiers can be ordered across posts
@@ -130,13 +132,17 @@ final class AttachmentResolver
                 }
 
                 $file['tier'] = $isPointed ? self::TIER_POINTED : ($file['kind'] === 'image' ? self::TIER_PICTURE : self::TIER_DOCUMENT);
+                $file['refs'] = $isPointed ? 0 : ($refs[(int) $id] ?? 0);
                 $candidates[] = $file;
             }
         }
 
         // Stable: within a tier, posts keep the order above (pointed first,
         // then newest first), and a post's files keep theirs.
-        usort($candidates, fn (array $a, array $b) => $a['tier'] <=> $b['tier']);
+        // Within a tier, a post other posts quote or reply to comes first: on
+        // d/613 the pinout diagram everyone kept quoting lost its slot to
+        // newer, unreferenced photos.
+        usort($candidates, fn (array $a, array $b) => [$a['tier'], $b['refs']] <=> [$b['tier'], $a['refs']]);
 
         $files = [];
         $overLimit = [];
@@ -191,6 +197,33 @@ final class AttachmentResolver
         }
 
         return $ids;
+    }
+
+    /**
+     * How many other shown posts quote or reply to each post.
+     *
+     * @param list<Post> $posts
+     * @return array<int, int> post id => count
+     */
+    private static function referenceCounts(array $posts): array
+    {
+        $counts = [];
+
+        foreach ($posts as $post) {
+            try {
+                $ids = Utils::getAttributeValues((string) $post->parsed_content, 'POSTMENTION', 'id');
+            } catch (Throwable) {
+                continue;
+            }
+
+            foreach (array_unique(array_map('intval', $ids)) as $id) {
+                if ($id !== (int) $post->id) {
+                    $counts[$id] = ($counts[$id] ?? 0) + 1;
+                }
+            }
+        }
+
+        return $counts;
     }
 
     /** @return list<int> */

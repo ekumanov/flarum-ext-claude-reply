@@ -170,6 +170,24 @@ class AttachmentResolverTest extends ClaudeReplyTestCase
         $this->assertStringContainsString('Files in posts #1, #2: over the limit of 2', implode("\n", $result->skipped));
     }
 
+    public function test_a_post_others_quote_outranks_newer_pictures(): void
+    {
+        $this->setting('ekumanov-claude-reply.max_attachments', '2');
+        $this->app();
+        $this->seed();
+        // The bot's own #4 quotes #2: #2's picture now beats the newer #3.
+        $this->database()->table('posts')->where('id', 34)->update(['content' => '<r><p><POSTMENTION discussionid="3" displayname="other" id="32" number="2">@"other"#p32</POSTMENTION> nice</p></r>']);
+
+        $posts = [];
+        foreach ([[31, 1, self::MEMBER], [32, 2, self::OTHER], [33, 3, self::MEMBER], [34, 4, self::BOT], [35, 5, self::MEMBER]] as [$id, $n, $u]) {
+            $posts[] = new ContextPost($id, $n, "user$u", $u, "user$u", '2026-01-01', 'text', $n === 1, $n === 5);
+        }
+        $result = $this->app()->getContainer()->make(AttachmentResolver::class)
+            ->resolve(CommentPost::find(35), new DiscussionContext('Pedals', [], $posts, 0, 5, [1, 2, 3, 4, 5]));
+
+        $this->assertSame(['notes.txt', 'other.png'], array_map(fn (Attachment $a) => $a->name, $result->files));
+    }
+
     public function test_private_and_internal_addresses_are_never_fetched(): void
     {
         foreach (['127.0.0.1', '10.1.2.3', '169.254.169.254', '192.168.0.1', '::1', '::ffff:127.0.0.1', 'fd00::1', '100.64.0.1'] as $ip) {
