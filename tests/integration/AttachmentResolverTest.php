@@ -42,6 +42,13 @@ class AttachmentResolverTest extends ClaudeReplyTestCase
         }
         $db->table('fof_upload_files')->delete();
 
+        // On MySQL the CREATE TABLE above commits the test's transaction, so
+        // the first test's rows outlive its rollback. Clear them, or every later
+        // test collides with discussion 3 and its posts.
+        $db->table('posts')->whereIn('id', [31, 32, 33, 34, 35])->delete();
+        $db->table('discussion_tag')->where('discussion_id', 3)->delete();
+        $db->table('discussions')->where('id', 3)->delete();
+
         $dir = $this->app()->getContainer()->make(Paths::class)->public.'/assets/files/t';
         @mkdir($dir, 0777, true);
 

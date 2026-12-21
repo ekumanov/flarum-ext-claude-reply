@@ -1,5 +1,6 @@
 import app from 'flarum/forum/app';
 import { override } from 'flarum/common/extend';
+import PostUser from 'flarum/forum/components/PostUser';
 import QuotaWarningModal from './components/QuotaWarningModal';
 import { mentionsBot, quotaState, spendOne } from './quota';
 
@@ -33,6 +34,20 @@ import { mentionsBot, quotaState, spendOne } from './quota';
  * "extension failed to initialize" error.
  */
 app.initializers.add('ekumanov/claude-reply', () => {
+  // Flarum 2.1 shows "via Claude" next to the bot's replies (the server stamps
+  // them with a post source, see PostPublisher) when the forum's "Show how posts
+  // were made" switch is on. Core's hover text for an extension's source is
+  // "Posted through a connected app", which reads as if a person posted through
+  // some tool; say what it is instead. Flarum 2.0 has no post sources and no
+  // such method, so there is nothing to patch there.
+  if (typeof PostUser.prototype.sourceTooltip === 'function') {
+    override(PostUser.prototype, 'sourceTooltip', function (original, post) {
+      if (post.source() === 'claude') return app.translator.trans('ekumanov-claude-reply.forum.post.source_tooltip', {}, true);
+
+      return original(post);
+    });
+  }
+
   // ReplyComposer lives in a lazy chunk in Flarum 2.0, so it cannot be imported
   // at the top level — that compiles to a registry lookup which is undefined at
   // evaluation time. Patch it when the chunk arrives instead. Guests never load

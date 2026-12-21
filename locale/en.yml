@@ -253,6 +253,10 @@ ekumanov-claude-reply:
       unknown_group: 'Unknown group (id {id})'
 
   forum:
+    post:
+      # Hover text on the "via Claude" byline (Flarum 2.1+, when the forum shows how posts were made).
+      source_tooltip: Written by Claude, an AI assistant, in reply to a member
+
     quota:
       title: No Claude reply for this post
       exhausted_one: >-
