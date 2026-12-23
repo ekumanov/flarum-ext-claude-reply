@@ -9,6 +9,7 @@ use Flarum\Post\CommentPost;
 use Flarum\Post\Post;
 use GuzzleHttp\Client as GuzzleClient;
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Eloquent\Collection;
 use Psr\Log\LoggerInterface;
 use s9e\TextFormatter\Utils;
 use Throwable;
@@ -92,7 +93,10 @@ final class AttachmentResolver
         $ids = array_values(array_unique([...$pointed, ...$this->newestFirst($context)]));
         $botId = $this->bot->id();
 
-        $posts = Post::query()->whereIn('id', $ids)->with('user')->get()->keyBy('id');
+        // Through the discussion's own comments(), not by id alone: a post hidden,
+        // made private or moved away since the context was built must not have
+        // its files read. See SourceRecheck for the rest of the job.
+        $posts = $trigger->discussion?->comments()->whereIn('id', $ids)->with('user')->get()->keyBy('id') ?? new Collection();
         $refs = self::referenceCounts($posts->all());
         $uploads = $this->hasUploads();
 

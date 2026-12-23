@@ -3,6 +3,8 @@
 namespace Ekumanov\ClaudeReply\Anthropic;
 
 use Anthropic\Client;
+use Anthropic\Core\Exceptions\APIException;
+use Anthropic\Core\Exceptions\APIStatusException;
 use Anthropic\Messages\CodeExecutionTool20260521;
 use Anthropic\Messages\Message;
 use Anthropic\Messages\ToolUseBlock;
@@ -41,8 +43,10 @@ use Symfony\Component\HttpClient\Psr18Client as SymfonyPsr18Client;
  * 0.1x. Within a turn the arithmetic inverts — the calls are seconds apart and
  * the prefix is identical because we only append — so the context carries a
  * breakpoint whenever a tool could extend the turn. {@see firstMessage()}.
+ *
+ * Not final only so the job's tests can stand in for the API.
  */
-final class ClaudeClient
+class ClaudeClient
 {
     /**
      * Wall-clock ceiling for one API call. Thinking turns are slow, and a turn
@@ -55,15 +59,23 @@ final class ClaudeClient
     /**
      * Wall-clock ceiling for the whole exchange, continuations included.
      *
-     * Has to leave room inside GenerateReplyJob's own 420s timeout for the
-     * token count, the context assembly and the publish. Without this a turn
-     * that paused twice could spend 3x TIMEOUT_SECONDS and be killed by the
-     * queue mid-publish, which is the one failure mode that can double-post.
+     * Without this a turn that paused twice could spend 3x TIMEOUT_SECONDS and
+     * be killed by the queue mid-publish. GenerateReplyJob also passes its own
+     * deadline, which wins when the steps before the turn were slow.
      */
     private const TOTAL_BUDGET_SECONDS = 340.0;
 
     /** Time allowed for pricing the attachments, one count_tokens call each. */
     private const MEASURE_SECONDS = 30.0;
+
+    /** Wall-clock ceiling for one count_tokens call. */
+    private const COUNT_SECONDS = 30.0;
+
+    /** Pause before the one retry in {@see withRetry()}, unless the API names its own. */
+    private const RETRY_DELAY_SECONDS = 1.0;
+
+    /** The longest pause worth making when the API names one. */
+    private const MAX_RETRY_DELAY_SECONDS = 15.0;
 
     /**
      * The same two ceilings when the code-execution sandbox is on.
@@ -71,8 +83,8 @@ final class ClaudeClient
      * Making something in the sandbox is slow in a way a text reply is not:
      * the model writes a program, runs it, reads the output, fixes it and runs
      * it again, all inside one API call when it can. A five-minute piece of
-     * music took longer than the text budget allows. These must still fit
-     * inside GenerateReplyJob::$timeout with room for the publish.
+     * music took longer than the text budget allows. Both are cut short by
+     * the job's deadline when less than this is left.
      */
     private const SANDBOX_TIMEOUT_SECONDS = 480.0;
 
@@ -112,24 +124,65 @@ final class ClaudeClient
      * The context builder walks the thread on a deliberately pessimistic
      * character heuristic; this is the authoritative number, used to refuse
      * an over-budget request before it is billed.
+     *
+     * @param float|null $deadline microtime() by which it must have answered
      */
-    public function countTokens(string $forumTitle, string $botName, string $context, ?Attachments $attachments = null): int
+    public function countTokens(string $forumTitle, string $botName, string $context, ?Attachments $attachments = null, ?float $deadline = null): int
     {
-        // The SDK's request option is advisory (see transporter()), so the
-        // same figure goes to the transport, which is what actually enforces
-        // it. This one has to stay short: it is spent before the reply budget
-        // starts, and both together must fit inside the queue job's timeout.
-        $timeout = 30.0;
-
-        return $this->client($timeout)->messages->countTokens(
+        return $this->withRetry(self::COUNT_SECONDS, $deadline, fn (Client $client, array $options) => $client->messages->countTokens(
             messages: [['role' => 'user', 'content' => $this->firstMessage($context, false, $attachments)]],
             model: $this->settings->model(),
             system: $this->systemPrompt->build($forumTitle, $botName),
             thinking: ['type' => 'adaptive'],
-            // One retry, not the SDK's default two: 3 x 30s here plus the
-            // reply's 340s would not fit inside the job's 420s timeout.
-            requestOptions: ['timeout' => $timeout, 'maxRetries' => 1],
-        )->inputTokens;
+            requestOptions: $options,
+        )->inputTokens);
+    }
+
+    /**
+     * Make a short, unbilled request, trying once more if it failed in passing.
+     *
+     * The retry is made here rather than by the SDK, which waits out a
+     * retry-after header of any length and so cannot be held to a deadline.
+     *
+     * @template T
+     * @param callable(Client, array<string, mixed>): T $request
+     * @return T
+     */
+    private function withRetry(float $maxSeconds, ?float $deadline, callable $request): mixed
+    {
+        for ($attempt = 1; ; $attempt++) {
+            // The SDK's request option is advisory (see transporter()), so the
+            // same figure goes to the transport, which is what enforces it.
+            $timeout = min($maxSeconds, $deadline === null ? INF : $deadline - microtime(true));
+
+            if ($timeout <= 0) {
+                throw new RuntimeException('claude-reply: no time left for this request');
+            }
+
+            try {
+                return $request($this->client($timeout), ['timeout' => $timeout, 'maxRetries' => 0]);
+            } catch (APIException $e) {
+                $header = $e->response?->getHeaderLine('retry-after') ?? '';
+                $delay  = is_numeric($header) ? max(self::RETRY_DELAY_SECONDS, (float) $header) : self::RETRY_DELAY_SECONDS;
+
+                if ($attempt > 1
+                    || ! self::isTransient($e)
+                    || $delay > self::MAX_RETRY_DELAY_SECONDS
+                    || ($deadline !== null && microtime(true) + $delay >= $deadline)) {
+                    throw $e;
+                }
+
+                usleep((int) ($delay * 1_000_000));
+            }
+        }
+    }
+
+    /** Worth one more try: no answer at all, a rate limit, or their side failing. */
+    private static function isTransient(APIException $e): bool
+    {
+        return ! $e instanceof APIStatusException
+            || in_array($e->status, [408, 409, 429], true)
+            || $e->status >= 500;
     }
 
     /**
@@ -140,21 +193,23 @@ final class ClaudeClient
      * isolates that file and says what each one costs. A file whose count
      * fails is left out and the model is told it could not be read.
      *
-     * @param int $baseTokens the count for the same request without files
+     * @param int        $baseTokens  the count for the same request without files
+     * @param float|null $jobDeadline microtime() the whole job's API work must end by
      */
-    public function fitAttachments(Attachments $attachments, string $forumTitle, string $botName, string $context, int $baseTokens, int $budget): Attachments
+    public function fitAttachments(Attachments $attachments, string $forumTitle, string $botName, string $context, int $baseTokens, int $budget, ?float $jobDeadline = null): Attachments
     {
         if ($attachments->files === []) {
             return $attachments;
         }
 
         // Up to 10 files at up to 2×30s each would otherwise come straight out
-        // of the job's timeout before the turn's own budget even starts.
-        $deadline = microtime(true) + self::MEASURE_SECONDS;
+        // of the job's timeout before the turn's own budget even starts. Each
+        // count gets only what is left of this, so the last one can't overrun.
+        $deadline = min(microtime(true) + self::MEASURE_SECONDS, $jobDeadline ?? INF);
 
-        return $attachments->withinBudget(function (Attachment $file) use ($forumTitle, $botName, $context, $baseTokens): ?int {
+        return $attachments->withinBudget(function (Attachment $file) use ($forumTitle, $botName, $context, $baseTokens, $deadline): ?int {
             try {
-                return max(0, $this->countTokens($forumTitle, $botName, $context, new Attachments([$file])) - $baseTokens);
+                return max(0, $this->countTokens($forumTitle, $botName, $context, new Attachments([$file]), $deadline) - $baseTokens);
             } catch (Throwable) {
                 return null;
             }
@@ -218,8 +273,11 @@ final class ClaudeClient
      *
      * Where the turn is still unfinished at the end, `stopReason` says so and
      * the caller refuses to publish it — see {@see ReplyResult::isIncomplete()}.
+     *
+     * @param float|null $jobDeadline microtime() to be done by; the one last call
+     *                                a turn waiting on tools gets may pass it by 30s
      */
-    public function reply(string $forumTitle, string $botName, string $context, int $discussionId, ?Attachments $attachments = null): ReplyResult
+    public function reply(string $forumTitle, string $botName, string $context, int $discussionId, ?Attachments $attachments = null, ?float $jobDeadline = null): ReplyResult
     {
         $tools      = [];
         $forumTools = $this->forumTools->enabled();
@@ -245,7 +303,10 @@ final class ClaudeClient
         $system     = $this->systemPrompt->build($forumTitle, $botName, $forumTools, $sandbox);
         $messages   = [['role' => 'user', 'content' => $this->firstMessage($context, $tools !== [], $attachments)]];
         $perCall    = $sandbox ? self::SANDBOX_TIMEOUT_SECONDS : self::TIMEOUT_SECONDS;
-        $deadline   = microtime(true) + ($sandbox ? self::SANDBOX_TOTAL_BUDGET_SECONDS : self::TOTAL_BUDGET_SECONDS);
+        $deadline   = min(
+            microtime(true) + ($sandbox ? self::SANDBOX_TOTAL_BUDGET_SECONDS : self::TOTAL_BUDGET_SECONDS),
+            $jobDeadline ?? INF,
+        );
 
         /**
          * The sandbox the turn is running in. A continuation sent without it
@@ -676,17 +737,15 @@ final class ClaudeClient
     /**
      * Download one sandbox file, with its name.
      *
+     * @param float|null $deadline microtime() by which it must be here
      * @return array{name: string, bytes: string, size: int}
      */
-    public function downloadFile(string $fileId): array
+    public function downloadFile(string $fileId, ?float $deadline = null): array
     {
-        $timeout = 60.0;
-        $files   = $this->client($timeout)->beta->files;
-        $betas   = ['files-api-2025-04-14'];
-        $options = ['timeout' => $timeout, 'maxRetries' => 1];
+        $betas = ['files-api-2025-04-14'];
 
-        $meta  = $files->retrieveMetadata($fileId, betas: $betas, requestOptions: $options);
-        $bytes = $files->download($fileId, betas: $betas, requestOptions: $options);
+        $meta  = $this->withRetry(60.0, $deadline, fn (Client $client, array $options) => $client->beta->files->retrieveMetadata($fileId, betas: $betas, requestOptions: $options));
+        $bytes = $this->withRetry(60.0, $deadline, fn (Client $client, array $options) => $client->beta->files->download($fileId, betas: $betas, requestOptions: $options));
 
         return ['name' => (string) $meta->filename, 'bytes' => $bytes, 'size' => (int) $meta->sizeBytes];
     }

@@ -46,12 +46,20 @@ final readonly class Attachments
         foreach ($this->files as $file) {
             // Measuring runs before the API turn's budget starts; it must not
             // eat into the job's timeout however many files there are.
-            if ($deadline !== null && microtime(true) > $deadline) {
+            $late = fn (): bool => $deadline !== null && microtime(true) >= $deadline;
+
+            if ($late()) {
                 $skipped[] = $file->label().': not measured in time, so left out';
                 continue;
             }
 
             $cost = $costOf($file);
+
+            if ($cost === null && $late()) {
+                // Cut off by the deadline, not refused: don't call it damaged.
+                $skipped[] = $file->label().': not measured in time, so left out';
+                continue;
+            }
 
             if ($cost === null) {
                 $skipped[] = $file->label().': could not be read (the file may be damaged, encrypted or too many pages)';

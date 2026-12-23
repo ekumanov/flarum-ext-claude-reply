@@ -3,6 +3,7 @@
 namespace Ekumanov\ClaudeReply\Job;
 
 use Carbon\Carbon;
+use Ekumanov\ClaudeReply\Access\SourceRecheck;
 use Ekumanov\ClaudeReply\Access\TriggerRecheck;
 use Ekumanov\ClaudeReply\Anthropic\ClaudeClient;
 use Ekumanov\ClaudeReply\Anthropic\ReplyResult;
@@ -39,12 +40,21 @@ class GenerateReplyJob extends AbstractJob
     public int $tries = 1;
 
     /**
-     * @var int Wall-clock cap. Must exceed ClaudeClient's longest turn budget
-     *          (600s with the code-execution sandbox on, 340s without) with
-     *          room for the token count, downloading generated files, and
-     *          the publish.
+     * @var int Wall-clock cap. The queue kills the worker here, with the spend
+     *          unrecorded and nothing posted, so the two deadlines below keep
+     *          every step inside it however slow the ones before it were.
      */
     public int $timeout = 720;
+
+    /**
+     * Seconds from the start by which the API turn must be over: room for the
+     * longest one (600s with the sandbox on) after a normal start. Slow counts
+     * and file downloads come out of the turn, not out of the publish.
+     */
+    private const MODEL_SECONDS = 620;
+
+    /** Seconds from the start after which no generated file is fetched or rendered. */
+    private const FILES_SECONDS = 700;
 
     public function __construct(public readonly int $logId) {}
 
@@ -60,6 +70,7 @@ class GenerateReplyJob extends AbstractJob
         GeneratedFiles $files,
         AttachmentResolver $resolver,
         TriggerRecheck $recheck,
+        SourceRecheck $sources,
     ): void {
         $row = ReplyLog::find($this->logId);
 
@@ -68,7 +79,7 @@ class GenerateReplyJob extends AbstractJob
         }
 
         try {
-            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files, $resolver, $recheck);
+            $this->run($row, $contextBuilder, $claude, $publisher, $bot, $sanitizer, $settings, $rawSettings, $log, $files, $resolver, $recheck, $sources);
         } catch (Throwable $e) {
             // A turn that failed partway was still billed for the calls that
             // completed. Recording them keeps the ledger honest and — because
@@ -101,7 +112,11 @@ class GenerateReplyJob extends AbstractJob
         GeneratedFiles $files,
         AttachmentResolver $resolver,
         TriggerRecheck $recheck,
+        SourceRecheck $sources,
     ): void {
+        $started = microtime(true);
+        $modelDeadline = $started + self::MODEL_SECONDS;
+
         $botUser = $bot->get();
         if ($botUser === null) {
             $this->markFailed($row, 'bot account not found');
@@ -133,6 +148,11 @@ class GenerateReplyJob extends AbstractJob
         $context = $contextBuilder->build($trigger);
         $rendered = $context->render();
 
+        // Everything below works from this snapshot, for up to minutes. Has the
+        // trigger, or any post the model is shown, been withdrawn meanwhile?
+        $withdrawn = fn (): ?string => $recheck->reason($row, CommentPost::find($row->trigger_post_id))
+            ?? $sources->reason((int) $row->discussion_id, $context);
+
         $row->context_posts = count($context->posts);
         $row->model = $settings->model();
         $row->save();
@@ -140,7 +160,7 @@ class GenerateReplyJob extends AbstractJob
         // Authoritative size check before anything is billed. The builder's
         // character heuristic is intentionally pessimistic, but a thread full
         // of CJK text or base64 blobs can still surprise it.
-        $actualTokens = $claude->countTokens($forumTitle, $botName, $rendered);
+        $actualTokens = $claude->countTokens($forumTitle, $botName, $rendered, deadline: $modelDeadline);
         $budget = $settings->contextTokenBudget();
 
         if ($actualTokens > $budget * 2) {
@@ -153,9 +173,17 @@ class GenerateReplyJob extends AbstractJob
             return;
         }
 
+        $attachments = $resolver->resolve($trigger, $context);
+
+        // Loading files can take half a minute, and measuring them sends them.
+        if (($reason = $withdrawn()) !== null) {
+            $this->markSkipped($row, $reason);
+            return;
+        }
+
         // Each file is measured on its own, so one the API cannot read (too many
         // pages, encrypted) costs only itself, not the whole reply.
-        $attachments = $claude->fitAttachments($resolver->resolve($trigger, $context), $forumTitle, $botName, $rendered, $actualTokens, $settings->attachmentTokenBudget());
+        $attachments = $claude->fitAttachments($attachments, $forumTitle, $botName, $rendered, $actualTokens, $settings->attachmentTokenBudget(), $modelDeadline);
 
         if (! $attachments->isEmpty()) {
             $log->info('claude-reply: uploaded files for this reply', [
@@ -165,7 +193,13 @@ class GenerateReplyJob extends AbstractJob
             ]);
         }
 
-        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $row->discussion_id, $attachments);
+        // Measuring can take as long again. Last look before the billed request.
+        if (($reason = $withdrawn()) !== null) {
+            $this->markSkipped($row, $reason);
+            return;
+        }
+
+        $result = $claude->reply($forumTitle, $botName, $rendered, (int) $row->discussion_id, $attachments, $modelDeadline);
 
         $this->recordUsage($row, $result);
 
@@ -194,10 +228,11 @@ class GenerateReplyJob extends AbstractJob
 
         // The turn can take minutes. If the post was moved, hidden or its
         // discussion retagged or made private meanwhile, publish nothing (no
-        // files either). The usage is already recorded: it was billed.
-        if (($reason = $recheck->reason($row, CommentPost::find($row->trigger_post_id))) !== null) {
+        // files either). The same if another post in the context was withdrawn:
+        // the answer may quote it. The usage is already recorded: it was billed.
+        if (($reason = $withdrawn()) !== null) {
             $this->markFailed($row, 'not published: '.$reason);
-            $log->warning('claude-reply: trigger changed during generation, reply not published', [
+            $log->warning('claude-reply: a post changed during generation, reply not published', [
                 'log_id' => $row->id,
                 'reason' => $reason,
             ]);
@@ -207,7 +242,7 @@ class GenerateReplyJob extends AbstractJob
         // Files the sandbox made. Fetched before the empty-text check: asked
         // for "only the file", a reply that is nothing but the attachment is
         // a complete answer.
-        $attached = $files->publish($result->fileIds, (int) $row->id);
+        $attached = $files->publish($result->fileIds, (int) $row->id, $started + self::FILES_SECONDS);
 
         if ($result->fileIds !== [] && count($attached) < count(array_unique($result->fileIds))) {
             $log->info('claude-reply: not every generated file was published', [

@@ -4,6 +4,7 @@ namespace Ekumanov\ClaudeReply\Reply;
 
 use Ekumanov\ClaudeReply\Settings\SettingsRepository;
 use Psr\Log\LoggerInterface;
+use RuntimeException;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 use Throwable;
@@ -41,9 +42,10 @@ final class MidiRenderer
     }
 
     /**
+     * @param float|null $deadline microtime() by which it must be done
      * @return string|null the MP3 bytes, or null if rendering failed
      */
-    public function toMp3(string $midiBytes): ?string
+    public function toMp3(string $midiBytes, ?float $deadline = null): ?string
     {
         if (! $this->available()) {
             return null;
@@ -71,7 +73,7 @@ final class MidiRenderer
                 '-F', $wav,
                 $this->settings->soundfontPath(),
                 $mid,
-            ]);
+            ], $deadline);
 
             $this->run([
                 $this->binary('lame'),
@@ -80,7 +82,7 @@ final class MidiRenderer
                 '--tt', 'Claude',
                 $wav,
                 $mp3,
-            ]);
+            ], $deadline);
 
             $bytes = @file_get_contents($mp3);
 
@@ -99,9 +101,15 @@ final class MidiRenderer
     }
 
     /** @param list<string|null> $command */
-    private function run(array $command): void
+    private function run(array $command, ?float $deadline): void
     {
-        $process = new Process($command, null, null, null, self::TIMEOUT_SECONDS);
+        $timeout = min(self::TIMEOUT_SECONDS, $deadline === null ? INF : $deadline - microtime(true));
+
+        if ($timeout <= 0) {
+            throw new RuntimeException('no time left to render it');
+        }
+
+        $process = new Process($command, null, null, null, $timeout);
         $process->mustRun();
     }
 

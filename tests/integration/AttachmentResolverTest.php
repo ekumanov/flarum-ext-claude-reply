@@ -104,10 +104,15 @@ class AttachmentResolverTest extends ClaudeReplyTestCase
         $db->table('discussions')->where('id', 3)->update(['first_post_id' => 31, 'last_post_id' => 35]);
     }
 
-    private function resolve(): Attachments
+    /** @param array<string, mixed>|null $change made to post #3 after the context was built */
+    private function resolve(?array $change = null): Attachments
     {
         $this->app();
         $this->seed();
+
+        if ($change !== null) {
+            $this->database()->table('posts')->where('id', 33)->update($change);
+        }
 
         $posts = [];
         foreach ([[31, 1, self::MEMBER], [32, 2, self::OTHER], [33, 3, self::MEMBER], [34, 4, self::BOT], [35, 5, self::MEMBER]] as [$id, $n, $u]) {
@@ -131,6 +136,15 @@ class AttachmentResolverTest extends ClaudeReplyTestCase
         $this->assertSame([5, 3, 2, 1], array_map(fn (Attachment $a) => $a->postNumber, $result->files));
         $this->assertSame(Attachment::TEXT, $result->files[0]->mediaType);
         $this->assertSame(Attachment::PDF, $result->files[3]->mediaType);
+    }
+
+    public function test_files_in_a_post_withdrawn_since_the_context_was_built_are_not_read(): void
+    {
+        foreach ([['hidden_at' => '2026-01-02 10:00:00'], ['is_private' => 1], ['discussion_id' => 2, 'number' => 9]] as $change) {
+            $names = array_map(fn (Attachment $a) => $a->name, $this->resolve($change)->files);
+
+            $this->assertSame(['notes.txt', 'other.png', 'manual.pdf'], $names, json_encode($change));
+        }
     }
 
     public function test_another_members_upload_linked_by_url_is_not_read_or_fetched(): void

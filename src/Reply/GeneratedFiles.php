@@ -59,10 +59,13 @@ final class GeneratedFiles
     /**
      * Download, vet and store the turn's files.
      *
-     * @param list<string> $fileIds in the order the sandbox produced them
+     * @param list<string> $fileIds  in the order the sandbox produced them
+     * @param float|null   $deadline microtime() after which nothing more is
+     *                               downloaded or rendered: the text reply still
+     *                               has to be posted before the job times out
      * @return list<array{name: string, url: string, image: bool, size: int}>
      */
-    public function publish(array $fileIds, int $logId): array
+    public function publish(array $fileIds, int $logId, ?float $deadline = null): array
     {
         if ($fileIds === []) {
             return [];
@@ -73,7 +76,7 @@ final class GeneratedFiles
 
         foreach ($fileIds as $id) {
             try {
-                $file = $this->claude->downloadFile($id);
+                $file = $this->claude->downloadFile($id, $deadline);
             } catch (Throwable $e) {
                 $this->log->warning('claude-reply: could not download a generated file', [
                     'log_id' => $logId,
@@ -127,7 +130,7 @@ final class GeneratedFiles
             // Where the server can render it, the MP3 goes first — it is the
             // one most people will play — and the MIDI follows it.
             if (in_array($file['ext'], ['mid', 'midi'], true)) {
-                $mp3 = $this->renderer->toMp3($file['bytes']);
+                $mp3 = $this->renderer->toMp3($file['bytes'], $deadline);
 
                 if ($mp3 !== null && strlen($mp3) <= self::MAX_AUDIO_BYTES) {
                     $this->store($disk, $stem.'.mp3', $slug.'.mp3', $mp3, false, $logId, $published);

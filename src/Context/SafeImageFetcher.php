@@ -206,11 +206,17 @@ final class SafeImageFetcher
         $tooBig = false;
         $ms = (int) max(1000, min(15000, $seconds * 1000));
 
+        // The string form needs PHP 8.3 and libcurl 7.85; the bitmask works before that.
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            curl_setopt($ch, CURLOPT_PROTOCOLS_STR, 'http,https');
+        } else {
+            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        }
+
         curl_setopt_array($ch, [
             CURLOPT_URL => $url,
             CURLOPT_RESOLVE => [$host.':'.$port.':'.(str_contains($ip, ':') ? '['.$ip.']' : $ip)],
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_PROTOCOLS_STR => 'http,https',
             CURLOPT_CONNECTTIMEOUT_MS => min(5000, $ms),
             CURLOPT_TIMEOUT_MS => $ms,
             CURLOPT_USERAGENT => self::USER_AGENT,
